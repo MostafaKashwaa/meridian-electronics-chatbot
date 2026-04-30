@@ -7,7 +7,7 @@ via a local proxy bridge (mcp_proxy_server.py).
 
 Usage:
     uv run python gradio_app.py              # Launch web UI
-    uv run python gradio_app.py --test       # Run CLI test scenarios
+    uv run python gradio_app.py --test       # Launch CLI test scenarios
 """
 
 import asyncio
@@ -27,8 +27,17 @@ load_dotenv(override=True)
 # ── Configuration ──────────────────────────────────────────────────────
 
 MODEL_NAME = os.getenv("MODEL_NAME", "gpt-4o-mini")
-MCP_PROXY_COMMAND = os.getenv("MCP_PROXY_COMMAND", "uv")
-MCP_PROXY_ARGS = os.getenv("MCP_PROXY_ARGS", "run mcp_proxy_server.py").split()
+
+# Detect whether to use uv or python for the proxy command.
+# HuggingFace Spaces may not have uv available.
+_has_uv = os.system("which uv >/dev/null 2>&1") == 0
+if _has_uv:
+    MCP_PROXY_COMMAND = os.getenv("MCP_PROXY_COMMAND", "uv")
+    MCP_PROXY_ARGS = os.getenv("MCP_PROXY_ARGS", "run mcp_proxy_server.py").split()
+else:
+    MCP_PROXY_COMMAND = os.getenv("MCP_PROXY_COMMAND", "python")
+    MCP_PROXY_ARGS = os.getenv("MCP_PROXY_ARGS", "mcp_proxy_server.py").split()
+
 MAX_TURNS = int(os.getenv("MAX_TURNS", "30"))
 
 SYSTEM_PROMPT = """You are Maya, a friendly and knowledgeable customer support assistant for **Meridian Electronics**. You help customers with:
@@ -47,7 +56,7 @@ You have access to an `auth_state` variable that tells you if the user is verifi
   - You can still help with product browsing (list/search products).
   - For anything order-related, ask them to verify first: "Please verify your identity by providing your email and PIN."
   - Ask for BOTH email and PIN together — don't ask for them one at a time.
-  - Do NOT call `get_customer` or `verify_customer_pin` on your own — wait for the user to provide credentials.
+  - Do NOT call `verify_customer_pin` on your own — the system handles verification. If the user provides credentials, the system will verify them before you respond.
 
 - **If `auth_state` has a `customer_id` and `customer_name`:**
   - The customer IS authenticated. Use their name! Say things like "Welcome back, {name}!"
@@ -69,105 +78,136 @@ You have access to the Meridian backend systems through MCP tools. Use them as n
 """
 
 
-# ── Auth State Builder ─────────────────────────────────────────────────
+# ── Direct MCP Tool Caller (for pre-auth) ──────────────────────────────
 
 
-def build_auth_state_from_response(
-    response: str, current_auth: dict[str, Any]
-) -> dict[str, Any]:
-    """Extract auth information from an agent response string.
+async def _call_mcp_tool_simple(
+    tool_name: str, arguments: dict[str, Any]
+) -> str | None:
+    """Call an MCP tool through the proxy and return the raw result text.
 
-    The OpenAI Agents SDK doesn't expose internal tool-call results directly,
-    so we parse the agent's final text output for auth-related patterns.
-    This is called after every agent run to detect new authentications.
-
-    Returns a NEW auth dict (doesn't mutate the input).
+    Uses a minimal agent session. This is ONLY used for the pre-verification
+    step so we can extract customer_id programmatically (not from parsed text).
     """
-    if current_auth.get("customer_id"):
-        # Already authenticated — keep it
-        return current_auth
+    try:
+        async with AsyncExitStack() as stack:
+            mcp_server = await stack.enter_async_context(
+                MCPServerStdio(
+                    params={
+                        "command": MCP_PROXY_COMMAND,
+                        "args": MCP_PROXY_ARGS,
+                    },
+                    client_session_timeout_seconds=30,
+                )
+            )
+            agent = Agent(
+                name="tool_caller",
+                instructions=(
+                    f"You ONLY call the tool '{tool_name}' with the exact arguments provided. "
+                    f"After calling it, repeat the ENTIRE result verbatim, word-for-word."
+                ),
+                model=MODEL_NAME,
+                mcp_servers=[mcp_server],
+            )
+            arg_str = ", ".join(f"{k}={v!r}" for k, v in arguments.items())
+            result = await Runner.run(
+                agent,
+                f"Call the tool '{tool_name}' with arguments: {arg_str}",
+                max_turns=3,
+            )
+            return result.final_output
+    except Exception:
+        return None
 
-    # Pattern 1: "Customer verified: Donald Garcia" followed by "Customer ID: uuid"
-    verified_match = re.search(
-        r"Customer verified:\s*([A-Za-z\s']+?)\s*\n.*?Customer ID:\s*([a-f0-9-]{36})",
-        response,
-        re.IGNORECASE | re.DOTALL,
+
+async def verify_customer_direct(
+    email: str, pin: str
+) -> dict[str, Any] | None:
+    """Verify a customer by calling verify_customer_pin directly.
+
+    Extracts customer_id from raw tool output programmatically, NOT from
+    agent-generated text. Returns auth dict or None.
+    """
+    raw = await _call_mcp_tool_simple(
+        "verify_customer_pin", {"email": email, "pin": pin}
     )
-    if verified_match:
-        return {
-            "customer_id": verified_match.group(2),
-            "customer_name": verified_match.group(1).strip(),
-        }
+    if not raw:
+        return None
 
-    # Pattern 2: "Your identity has been successfully verified" + mentions a name
+    # Extract the Customer ID UUID from the raw tool output
+    uuid_match = re.search(r"Customer ID:\s*([a-f0-9-]{36})", raw)
     name_match = re.search(
-        r"(?:verified|authenticated|welcome\s+back)[^.]*?([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)",
-        response,
-        re.IGNORECASE,
+        r"Customer verified:\s*([A-Za-z\s']+?)\s*$", raw, re.MULTILINE
     )
-    id_match = re.search(
-        r"Customer ID:\s*([a-f0-9-]{36})",
-        response,
-        re.IGNORECASE,
-    )
-    if id_match and name_match:
+    email_match = re.search(r"Email:\s*(\S+@\S+)", raw)
+
+    if uuid_match and name_match:
         return {
-            "customer_id": id_match.group(1),
+            "customer_id": uuid_match.group(1),
             "customer_name": name_match.group(1).strip(),
+            "email": email_match.group(1) if email_match else email,
         }
 
-    # Pattern 3: Fallback — just a UUID and name
-    id_match = re.search(r"([a-f0-9-]{36})", response)
-    name_match = re.search(r"(?:Donald|Michelle|Laura|Amanda|Gina|Thomas|Justin|Jason|Samuel|William)\s+[A-Z][a-z]+", response)
-    if id_match and name_match:
-        return {
-            "customer_id": id_match.group(1),
-            "customer_name": name_match.group(0),
-        }
-
-    return current_auth
+    return None
 
 
-def get_customer_id_from_state(auth_state: dict[str, Any]) -> str | None:
-    """Get the customer_id from auth state, or None if not authenticated."""
-    cid = auth_state.get("customer_id")
-    return str(cid) if cid else None
+# ── Auth State Management ──────────────────────────────────────────────
 
 
 def build_auth_html(auth_state: dict[str, Any]) -> str:
     """Build the authentication status HTML badge."""
     if auth_state.get("customer_id"):
         name = auth_state.get("customer_name", "Customer")
-        cid = auth_state["customer_id"][:8] + "…"  # Truncate UUID for display
+        cid = auth_state["customer_id"][:8] + "\u2026"  # Truncate UUID
         return (
             '<div class="auth-status verified">'
-            '<span class="badge verified">🟢 Verified</span> '
-            f'<strong>{name}</strong> <span style="color:#666;font-size:0.9em">(ID: {cid})</span>'
-            '</div>'
+            '<span class="badge verified">\U0001f7e2 Verified</span> '
+            f"<strong>{name}</strong> <span style=\"color:#666;font-size:0.9em\">(ID: {cid})</span>"
+            "</div>"
         )
     else:
         return (
             '<div class="auth-status unverified">'
-            '<span class="badge unverified">⚪ Unverified</span> '
-            '<strong>Authentication:</strong> Not logged in. '
+            '<span class="badge unverified">\u26aa Unverified</span> '
+            "<strong>Authentication:</strong> Not logged in. "
             'Say <em>"verify my identity"</em> to get started.'
-            '</div>'
+            "</div>"
         )
 
 
-# ── Agent Runner ───────────────────────────────────────────────────────
+# ── Credential Extraction ──────────────────────────────────────────────
+
+_EMAIL_RE = re.compile(r"([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})")
 
 
-async def run_agent(
-    auth_state: dict[str, Any],
-    user_message: str,
-    history: list | None = None,
-) -> tuple[str, dict[str, Any]]:
-    """Run the agent with the given auth state and user message.
+def extract_credentials_from_message(message: str) -> tuple[str, str] | None:
+    """Check if a user message contains email + PIN for verification.
 
-    Returns (response_text, updated_auth_state).
+    Returns (email, pin) if found, None otherwise.
     """
-    # Build auth-aware system prompt
+    message_lower = message.lower()
+
+    # Pattern 1: explicit "email ... pin ..." keywords (most reliable)
+    email_m = re.search(r"(?:email|e-mail)[:\s]*([^\s,;]+)", message_lower)
+    pin_m = re.search(r"(?:pin|code|password)[:\s]*(\d{4})\b", message_lower)
+
+    if email_m and pin_m:
+        return (email_m.group(1), pin_m.group(1))
+
+    # Pattern 2: any email + any 4-digit PIN nearby
+    email_m2 = _EMAIL_RE.search(message)
+    pin_m2 = re.search(r"(?<!\d)(\d{4})(?!\d)", message)
+    if email_m2 and pin_m2:
+        return (email_m2.group(1), pin_m2.group(1))
+
+    return None
+
+
+# ── System Prompt Builder ──────────────────────────────────────────────
+
+
+def build_instructions(auth_state: dict[str, Any], history: list | None = None) -> str:
+    """Build the full instructions including auth context and conversation history."""
     if auth_state.get("customer_id"):
         auth_context = (
             f"The customer IS authenticated:\n"
@@ -187,7 +227,6 @@ async def run_agent(
 
     # Add conversation context for continuity
     if history and len(history) > 0:
-        # Include only the last few exchanges for context
         recent = history[-6:] if len(history) > 6 else history
         context_lines = ["\n## Conversation History (for context)"]
         for h in recent:
@@ -201,6 +240,50 @@ async def run_agent(
                 context_lines.append(f"Assistant: {bot_text}")
         instructions += "\n" + "\n".join(context_lines)
 
+    return instructions
+
+
+# ── Agent Runner ───────────────────────────────────────────────────────
+
+
+async def run_agent(
+    auth_state: dict[str, Any],
+    user_message: str,
+    history: list | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Run the agent with the given auth state and user message.
+
+    Before running the agent, checks if the user is trying to authenticate.
+    If so, calls verify_customer_pin directly to extract the customer_id
+    programmatically, then passes it as structured data to the agent.
+
+    Returns (response_text, updated_auth_state).
+    """
+    new_auth_state = dict(auth_state)  # Don't mutate the input
+
+    # ── Step 1: Check if user is trying to authenticate ──
+    if not new_auth_state.get("customer_id"):
+        credentials = extract_credentials_from_message(user_message)
+        if credentials:
+            email, pin = credentials
+            auth_result = await verify_customer_direct(email, pin)
+            if auth_result:
+                new_auth_state = auth_result
+
+    # ── Step 2: Build auth-aware system prompt ──
+    instructions = build_instructions(new_auth_state, history)
+
+    # ── Step 3: Build the appropriate user prompt ──
+    if new_auth_state.get("customer_id") and not auth_state.get("customer_id"):
+        # Just authenticated — welcome them
+        prompt = (
+            f"The customer {new_auth_state['customer_name']} (email: {new_auth_state.get('email', '')}) "
+            f"has just been verified. Welcome them warmly and ask how you can help."
+        )
+    else:
+        prompt = user_message
+
+    # ── Step 4: Run the agent ──
     async with AsyncExitStack() as stack:
         mcp_server = await stack.enter_async_context(
             MCPServerStdio(
@@ -216,12 +299,9 @@ async def run_agent(
             mcp_servers=[mcp_server],
         )
 
-        result = await Runner.run(agent, user_message, max_turns=MAX_TURNS)
+        result = await Runner.run(agent, prompt, max_turns=MAX_TURNS)
 
-    # Extract auth state from response
-    new_auth = build_auth_state_from_response(result.final_output, auth_state)
-
-    return result.final_output, new_auth
+    return result.final_output, new_auth_state
 
 
 # ── Gradio UI ──────────────────────────────────────────────────────────
@@ -241,20 +321,12 @@ async def on_submit(
     except Exception as e:
         error_msg = str(e)
         if "401" in error_msg or "API key" in error_msg or "api_key" in error_msg.lower():
-            result = "⚠️ **The AI service is not configured correctly.** Please contact support."
+            result = "\u26a0\ufe0f **The AI service is not configured correctly.** Please contact support."
         elif "connect" in error_msg.lower() or "timeout" in error_msg.lower():
-            result = "⚠️ **The backend system is temporarily unavailable.** Please try again in a moment."
+            result = "\u26a0\ufe0f **The backend system is temporarily unavailable.** Please try again in a moment."
         else:
-            result = f"⚠️ **Sorry, I hit an error:** {e}\n\nPlease try again or rephrase your question."
+            result = f"\u26a0\ufe0f **Sorry, I hit an error:** {e}\n\nPlease try again or rephrase your question."
         return result, auth_state, build_auth_html(auth_state)
-
-    # If we just became authenticated, append a confirmation
-    if not auth_state.get("customer_id") and new_auth_state.get("customer_id"):
-        name = new_auth_state.get("customer_name", "")
-        result += (
-            f"\n\n---\n✅ *You're now authenticated as **{name}**. "
-            f"You can ask about your orders or place new ones!*"
-        )
 
     return result, new_auth_state, build_auth_html(new_auth_state)
 
@@ -295,19 +367,15 @@ def create_app() -> gr.Blocks:
         background: #ff9800;
         color: white;
     }
-    .test-users-btn {
-        margin-top: 8px;
-        font-size: 13px;
-    }
     """
 
     with gr.Blocks(
-        title="Meridian Electronics — Customer Support",
+        title="Meridian Electronics \u2014 Customer Support",
         css=custom_css,
         theme=gr.themes.Soft(primary_hue="blue", neutral_hue="slate"),
     ) as app:
         gr.Markdown(
-            "# 🖥️ **Meridian Electronics**\n"
+            "# \U0001f5a5\ufe0f **Meridian Electronics**\n"
             "### AI Customer Support Assistant\n\n"
             "Ask about products, check your orders, or place new ones."
         )
@@ -318,10 +386,10 @@ def create_app() -> gr.Blocks:
 
         # Quick action buttons
         with gr.Row(equal_height=True):
-            verify_btn = gr.Button("🔑 Verify Identity", size="sm", min_width=140)
-            products_btn = gr.Button("📦 Browse Products", size="sm", min_width=140)
-            orders_btn = gr.Button("📋 My Orders", size="sm", min_width=140)
-            help_btn = gr.Button("❓ Help", size="sm", min_width=100)
+            verify_btn = gr.Button("\U0001f511 Verify Identity", size="sm", min_width=140)
+            products_btn = gr.Button("\U0001f4e6 Browse Products", size="sm", min_width=140)
+            orders_btn = gr.Button("\U0001f4cb My Orders", size="sm", min_width=140)
+            help_btn = gr.Button("\u2753 Help", size="sm", min_width=100)
 
         chatbot = gr.ChatInterface(
             fn=on_submit,
@@ -343,25 +411,25 @@ def create_app() -> gr.Blocks:
         )
 
         # Quick action click handlers
-        async def on_verify_click(auth_st, history):
+        async def on_verify_click():
             return "I'd like to verify my identity"
 
-        async def on_products_click(auth_st, history):
+        async def on_products_click():
             return "Show me what products you have"
 
-        async def on_orders_click(auth_st, history):
+        async def on_orders_click():
             return "Show me my orders"
 
-        async def on_help_click(auth_st, history):
+        async def on_help_click():
             return "What can you help me with?"
 
-        verify_btn.click(on_verify_click, [auth_state, chatbot], chatbot.textbox)
-        products_btn.click(on_products_click, [auth_state, chatbot], chatbot.textbox)
-        orders_btn.click(on_orders_click, [auth_state, chatbot], chatbot.textbox)
-        help_btn.click(on_help_click, [auth_state, chatbot], chatbot.textbox)
+        verify_btn.click(on_verify_click, None, chatbot.textbox)
+        products_btn.click(on_products_click, None, chatbot.textbox)
+        orders_btn.click(on_orders_click, None, chatbot.textbox)
+        help_btn.click(on_help_click, None, chatbot.textbox)
 
         # Test users reference (collapsible)
-        with gr.Accordion("📋 Test Users (for demo)", open=False):
+        with gr.Accordion("\U0001f4cb Test Users (for demo)", open=False):
             gr.Markdown(
                 "| Email | PIN |\n"
                 "|---|---|\n"
@@ -432,18 +500,18 @@ async def run_scenario(
     # Pre-authenticate if needed
     if scenario.get("auth_email") and not auth_state.get("customer_id"):
         auth_msg = f"Verify my identity: email {scenario['auth_email']}, pin {scenario['auth_pin']}"
-        print(f"  🔑 Pre-auth: {scenario['auth_email']}")
+        print(f"  \U0001f511 Pre-auth: {scenario['auth_email']}")
         auth_resp, auth_state = await run_agent(auth_state, auth_msg)
         if auth_state.get("customer_id"):
-            print(f"  ✅ Authenticated as: {auth_state.get('customer_name')}")
+            print(f"  \u2705 Authenticated as: {auth_state.get('customer_name')}")
         else:
-            print(f"  ❌ Pre-auth failed: {auth_resp[:200]}")
-            # Continue anyway
+            print(f"  \u274c Pre-auth failed: {auth_resp[:200]}")
+            # Continue anyway — the scenario might still work
 
     response, auth_state = await run_agent(auth_state, scenario["message"])
     passed = bool(re.search(scenario["expect"], response, re.IGNORECASE))
 
-    status = "✅ PASS" if passed else "❌ FAIL"
+    status = "\u2705 PASS" if passed else "\u274c FAIL"
     print(f"  Bot: {response[:300]}")
     print(f"  Status: {status}")
 
@@ -453,7 +521,7 @@ async def run_scenario(
 async def run_all_tests():
     """Run all test scenarios in sequence with auth state preserved."""
     print("=" * 60)
-    print("  Meridian Electronics — Chatbot Test Suite")
+    print("  Meridian Electronics \u2014 Chatbot Test Suite")
     print(f"  Model: {MODEL_NAME}")
     print("=" * 60)
 
