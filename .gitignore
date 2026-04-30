@@ -1,24 +1,21 @@
 # Python
 __pycache__/
-*.py[cod]
-*.swp
-*.swo
-*~
-.DS_Store
+*.pyc
+*.pyo
+.venv/
+venv/
 *.egg-info/
 dist/
-build/
 
-# Virtual environment
-.venv/
-
-# Environment variables
+# Environment
 .env
-.env.swp
+*.swp
+*.swo
 
 # IDE
 .vscode/
 .idea/
 
-# HuggingFace Spaces cache
-.huggingface/
+# OS
+.DS_Store
+Thumbs.db
