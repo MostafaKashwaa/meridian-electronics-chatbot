@@ -1,13 +1,16 @@
-# Meridian Chatbot — Core Dependencies
-# Managed via pyproject.toml (uv). This file is for reference only.
-#
-# Install with: uv sync
-#
-# Key packages:
-# - mcp>=1.27.0          MCP SDK (client + server)
-# - openai-agents>=0.0.7 OpenAI Agents SDK (with MCP support)
-# - python-dotenv>=1.0.0 Environment variable loading
-# - httpx>=0.27.0        HTTP client (used by MCP's Streamable HTTP)
-#
-# UI layer (optional, install separately):
-# - gradio>=5.0.0        For Gradio UI
+# Meridian Electronics AI Customer Support Chatbot
+# Core dependencies (managed via pyproject.toml + uv)
+
+# MCP & Agent
+mcp>=1.6.0
+openai-agents>=0.0.9
+
+# UI
+gradio>=5.0.0
+
+# Utilities
+python-dotenv>=1.0.0
+httpx>=0.27.0
+
+# Google Generative AI (not currently used - using OpenAI instead)
+# google-genai>=1.0.0
